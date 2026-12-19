@@ -10,6 +10,8 @@ DEV_USER=''
 PASSWORD_STDIN=false
 SSH_KEY_FILE=''
 SUDO_MODE=nopasswd
+SUDO_MODE_SUPPLIED=false
+SET_ZSH_SHELL=false
 INSTALL_DOCKER=true
 START_SERVICES=true
 UPGRADE=true
@@ -38,7 +40,8 @@ Usage: lxc-dev-bootstrap.sh [developer-username] [options]
   --user NAME              Developer account (otherwise prompt on a TTY)
   --password-stdin         Read one password line from stdin (never logged)
   --ssh-key-file PATH      Add public SSH key(s) to authorized_keys
-  --sudo-mode MODE         'nopasswd' (default) or 'password'
+  --sudo-mode MODE         'nopasswd' or 'password' (new accounts default to nopasswd)
+  --set-zsh-shell          Change an existing user's login shell to Zsh
   --docker-source SOURCE   'auto' (default), 'official', or 'distro'
   --no-docker              Do not install Docker / Docker Compose
   --no-services            Do not enable/start system services
@@ -54,7 +57,9 @@ Examples:
 
 A username alone is NONINTERACTIVE: new accounts keep a locked password
 until one is set via passwd, unless an SSH key or --password-stdin is supplied.
-The script sets up passwordless sudo by default, matching the Arch predecessor.
+New accounts default to passwordless sudo and Zsh. Existing accounts retain
+password, login shell and sudo configuration unless explicitly overridden.
+Docker installation still adds the user to the root-equivalent docker group.
 HELP
 }
 
@@ -75,7 +80,8 @@ parse_args() {
         SSH_KEY_FILE=$2; shift 2 ;;
       --sudo-mode)
         (($# >= 2)) || die '--sudo-mode requires a value.'
-        SUDO_MODE=$2; shift 2 ;;
+        SUDO_MODE=$2; SUDO_MODE_SUPPLIED=true; shift 2 ;;
+      --set-zsh-shell) SET_ZSH_SHELL=true; shift ;;
       --docker-source)
         (($# >= 2)) || die '--docker-source requires a value.'
         DOCKER_SOURCE=$2; shift 2 ;;
@@ -392,23 +398,31 @@ setup_account() {
     useradd -m -U -s "$(command -v zsh)" "$DEV_USER"
     CREATED_ACCOUNT=true
   fi
-  usermod -s "$(command -v zsh)" "$DEV_USER"
+  if [[ $CREATED_ACCOUNT == false ]]; then
+    log "Reusing existing account: $DEV_USER"
+    if [[ $SET_ZSH_SHELL == true ]]; then
+      usermod -s "$(command -v zsh)" "$DEV_USER"
+    fi
+  fi
   DEV_HOME=$(getent passwd "$DEV_USER" | cut -d: -f6)
   [[ -d $DEV_HOME && $DEV_HOME == /* && $DEV_HOME != / ]] || die "Invalid user home: $DEV_HOME"
   # Group grants no sudo by itself; our managed sudoers rule is authoritative.
   local admin_group
   case "$FAMILY" in debian) admin_group=sudo ;; *) admin_group=wheel ;; esac
-  if getent group "$admin_group" >/dev/null; then usermod -aG "$admin_group" "$DEV_USER"; fi
+  if [[ $CREATED_ACCOUNT == true || $SUDO_MODE_SUPPLIED == true ]]; then
+    if getent group "$admin_group" >/dev/null; then usermod -aG "$admin_group" "$DEV_USER"; fi
+  fi
 
   if [[ $PASSWORD_STDIN == true ]]; then
     printf '%s:%s\n' "$DEV_USER" "$ACCOUNT_PASSWORD" | chpasswd
     unset ACCOUNT_PASSWORD
-  elif [[ -t 0 && $USERNAME_SUPPLIED == false ]]; then
+  elif [[ $CREATED_ACCOUNT == true && -t 0 && $USERNAME_SUPPLIED == false ]]; then
     passwd "$DEV_USER"
   elif [[ $CREATED_ACCOUNT == true ]]; then
     warn "Account $DEV_USER has no password; use passwd $DEV_USER or SSH public key authentication."
   fi
 
+  if [[ $CREATED_ACCOUNT == true || $SUDO_MODE_SUPPLIED == true ]]; then
   local sudo_rule tmp
   sudo_rule="/etc/sudoers.d/20-lxc-dev-bootstrap-$DEV_USER"
   tmp=$(mktemp)
@@ -422,6 +436,9 @@ setup_account() {
   [[ -d /etc/sudoers.d ]] || install -d -m 0755 /etc/sudoers.d
   install -m 0440 "$tmp" "$sudo_rule"
   rm -f "$tmp"
+  else
+    log "Preserving existing sudo configuration for $DEV_USER"
+  fi
 
   if [[ $INSTALL_DOCKER == true ]]; then
     getent group docker >/dev/null || groupadd docker
@@ -442,7 +459,8 @@ setup_account() {
 
 install_arch_yay() {
   [[ $INSTALL_YAY == true ]] || return 0
-  [[ $SUDO_MODE == nopasswd ]] || die '--arch-yay requires --sudo-mode nopasswd for noninteractive makepkg dependencies.'
+  [[ $SUDO_MODE == nopasswd ]] || die '--arch-yay requires passwordless sudo for noninteractive makepkg dependencies.'
+  as_dev sudo -n true || die '--arch-yay requires existing passwordless sudo or explicit --sudo-mode nopasswd.'
   log "Install yay AUR helper as $DEV_USER (explicitly opted in)"
   if command -v yay >/dev/null 2>&1; then return 0; fi
   if pkg_has yay; then
@@ -476,6 +494,9 @@ setup_user_shell() {
   [[ -f $DEV_HOME/.oh-my-zsh/oh-my-zsh.sh ]] || die 'Oh My Zsh installation is incomplete.'
   [[ -f $DEV_HOME/.local/share/zsh-autosuggestions/zsh-autosuggestions.zsh ]] || die 'Zsh autosuggestions installation is incomplete.'
 
+  if [[ -f $DEV_HOME/.zshrc && ! -e $DEV_HOME/.zshrc.bootstrap.bak ]]; then
+    as_dev cp -p -- "$DEV_HOME/.zshrc" "$DEV_HOME/.zshrc.bootstrap.bak"
+  fi
   as_dev touch "$DEV_HOME/.zshrc"
   # Remove either older Arch marker or this script's marker. Preserve user edits.
   as_dev sed -i \
@@ -537,7 +558,9 @@ verify_setup() {
       systemctl is-active --quiet docker.service || warn 'Docker service is not active; LXC nesting/keyctl/cgroup settings may be required.'
     fi
   fi
-  if [[ $SUDO_MODE == nopasswd ]]; then
+  if [[ $CREATED_ACCOUNT == false && $SUDO_MODE_SUPPLIED == false ]]; then
+    log "Existing sudo configuration retained; skipping managed sudo verification"
+  elif [[ $SUDO_MODE == nopasswd ]]; then
     as_dev sudo -n true || die 'Passwordless sudo verification failed.'
   else
     visudo -cf "/etc/sudoers.d/20-lxc-dev-bootstrap-$DEV_USER" >/dev/null
